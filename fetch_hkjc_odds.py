@@ -1,4 +1,4 @@
-import csv, json, os, subprocess, urllib.parse
+import csv, json, os, subprocess, time, urllib.parse
 from datetime import datetime, timezone, timedelta
 
 CSV_FILE = 'bet_ledger_tracking_odds_all.csv'
@@ -11,6 +11,8 @@ FIELDNAMES = [
     "midnight_status", "midnight_captured_at", "midnight_home", "midnight_draw", "midnight_away",
     "within120_status", "within120_captured_at", "within120_home", "within120_draw", "within120_away",
     "within60_status", "within60_captured_at", "within60_home", "within60_draw", "within60_away",
+    "within15_status", "within15_captured_at", "within15_home", "within15_draw", "within15_away",
+    "overround", "signal_tags",
     "result_home", "result_away", "result_outcome", "result_checked_at"
 ]
 
@@ -20,7 +22,7 @@ QUERY_MATCH_LIST = "query matchList($startIndex:Int$endIndex:Int$startDate:Strin
 
 QUERY_MATCH_RESULTS = "query matchResults($startDate:String$endDate:String$startIndex:Int$endIndex:Int$teamId:String){matchNumByDate(startDate:$startDate endDate:$endDate teamId:$teamId){total}matches:matchResult(startDate:$startDate endDate:$endDate startIndex:$startIndex endIndex:$endIndex teamId:$teamId){id status frontEndId matchDayOfWeek matchNumber matchDate kickOffTime sequence homeTeam{id name_en name_ch}awayTeam{id name_en name_ch}tournament{code name_en name_ch}results{homeResult awayResult ttlCornerResult resultConfirmType payoutConfirmed stageId resultType sequence}poolInfo{payoutRefundPools refundPools ntsInfo entInfo definedPools ngsInfo{str name_en name_ch instNo}agsInfo{str name_en name_ch}}}}"
 
-def get_gql(query, variables):
+def get_gql(query, variables, retries=3):
     params = urllib.parse.urlencode({
         "query": query,
         "variables": json.dumps(variables, separators=(",", ":"))
@@ -33,8 +35,15 @@ def get_gql(query, variables):
         "-H", "Referer: https://bet.hkjc.com/",
         "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return json.loads(res.stdout)
+    last_err = None
+    for attempt in range(retries):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return json.loads(res.stdout)
+        except Exception as e:
+            last_err = e
+            time.sleep(2 * (attempt + 1))
+    raise last_err
 
 def now_iso():
     return datetime.now(UTC_TZ).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -57,6 +66,37 @@ def extract_had(match):
                     return odds["H"], odds["D"], odds["A"]
     return None
 
+def compute_signals(row):
+    tags = []
+    try:
+        oh, od, oa = float(row["opening_home"]), float(row["opening_draw"]), float(row["opening_away"])
+        # 尋找目前最新已記錄節點賠率
+        curr = None
+        for prefix in ("within15", "within60", "within120", "midnight"):
+            if row.get(f"{prefix}_status") == "recorded" and row.get(f"{prefix}_home"):
+                curr = (float(row[f"{prefix}_home"]), float(row[f"{prefix}_draw"]), float(row[f"{prefix}_away"]), prefix)
+                break
+        if not curr:
+            curr = (oh, od, oa, "opening")
+
+        ch, cd, ca, stage = curr
+        overround = round((1.0 / ch + 1.0 / cd + 1.0 / ca) * 100, 2)
+
+        if stage != "opening":
+            # D01: 和波單獨下跌，同時主客勝均無下跌
+            if cd < od and ch >= oh and ca >= oa:
+                tags.append("D01_SOLO_DRAW_DROP")
+            # B06: 臨場任一項大幅下跌 >= 5%
+            if (oh - ch) / oh >= 0.05:
+                tags.append("B06_HOME_DROP_5PCT")
+            if (od - cd) / od >= 0.05:
+                tags.append("B06_DRAW_DROP_5PCT")
+            if (oa - ca) / oa >= 0.05:
+                tags.append("B06_AWAY_DROP_5PCT")
+        return f"{overround}%", "|".join(tags)
+    except Exception:
+        return "", ""
+
 def main():
     rows_by_fb, ordered_fbs = {}, []
     if os.path.exists(CSV_FILE):
@@ -72,7 +112,7 @@ def main():
     captured_str = now_iso()
 
     all_matches = []
-    for start_idx in (1, 61, 121, 181):
+    for start_idx in (1, 61, 121, 181, 241):
         vars_ml = {
             "fbOddsTypes": ["HAD", "EHA"], "fbOddsTypesM": ["HAD", "EHA"],
             "inplayOnly": False, "featuredMatchesOnly": False,
@@ -112,7 +152,9 @@ def main():
                 "opening_status": "recorded", "opening_captured_at": captured_str,
                 "opening_home": had[0], "opening_draw": had[1], "opening_away": had[2],
                 "midnight_status": "not_applicable" if now_hk >= mid_dt_hk else "pending",
-                "within120_status": "pending", "within60_status": "pending",
+                "within120_status": "pending",
+                "within60_status": "pending",
+                "within15_status": "pending",
             })
             rows_by_fb[fb] = row
             ordered_fbs.append(fb)
@@ -123,6 +165,8 @@ def main():
                 row["opening_status"] = "recorded"
                 row["opening_captured_at"] = captured_str
                 row["opening_home"], row["opening_draw"], row["opening_away"] = had
+            if not row.get("within15_status"):
+                row["within15_status"] = "pending"
 
         if row.get("midnight_status") == "pending" and now_hk >= mid_dt_hk:
             row["midnight_status"] = "recorded"
@@ -139,6 +183,12 @@ def main():
             row["within60_captured_at"] = captured_str
             row["within60_home"], row["within60_draw"], row["within60_away"] = had
 
+        if row.get("within15_status") != "recorded" and 0 < mins_to_ko <= 18:
+            row["within15_status"] = "recorded"
+            row["within15_captured_at"] = captured_str
+            row["within15_home"], row["within15_draw"], row["within15_away"] = had
+
+        row["overround"], row["signal_tags"] = compute_signals(row)
         updated += 1
 
     try:
@@ -166,7 +216,7 @@ def main():
         for fb in ordered_fbs:
             writer.writerow({k: rows_by_fb[fb].get(k, "") for k in FIELDNAMES})
 
-    print(f"HKJC fetch OK: {updated} active matches processed.")
+    print(f"[{now_hk.strftime('%Y-%m-%d %H:%M:%S')}] HKJC fetch OK: {updated} active matches processed.")
 
 if __name__ == "__main__":
     main()
