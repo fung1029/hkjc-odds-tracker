@@ -1,12 +1,16 @@
-name: HKJC Odds 15-Min Auto Sync
+name: HKJC Odds 10-Min Auto Sync
 
 on:
   schedule:
-    - cron: '13,28,43,58 * * * *'
+    - cron: '6,16,26,36,46,56 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: hkjc-odds-tracker-sync
+  cancel-in-progress: false
 
 jobs:
   fetch-and-save-csv:
@@ -14,6 +18,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Connect to Tailscale Network
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
+      - name: Route Traffic via HK Exit Node (100.117.218.90)
+        run: |
+          sudo tailscale set --exit-node=100.117.218.90 --exit-node-allow-lan-access=true
+          sleep 2
+          echo "Exit Country: $(curl -s https://ipinfo.io/country)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -29,4 +44,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add bet_ledger_tracking_odds_all.csv
           git diff --staged --quiet || git commit -m "chore: auto update HKJC odds ($(date -u +'%Y-%m-%d %H:%M UTC'))"
-          git push
+          git pull --rebase --autostash origin main
+          git push origin main
